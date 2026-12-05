@@ -249,3 +249,120 @@ describe("Scheduler robustness", () => {
     expect(scheduler.stats().running).toBe(1);
   });
 });
+
+describe("Scheduler typed slots", () => {
+  test("a slot only receives jobs of its declared types; untyped slots take anything", () => {
+    setup(2);
+    executor.slots[0]!.types = new Set(["resize"]);
+    const fake = submit({ type: "fake" });
+    const resize = submit({ type: "resize" });
+    const bySlot = Object.fromEntries(executor.assigned.map((x) => [x.slot.id, x.job.id]));
+    expect(bySlot["w1:0"]).toBe(resize.id);
+    expect(bySlot["w1:1"]).toBe(fake.id);
+  });
+
+  test("a typed slot stays idle when nothing matches, and other slots still fill", () => {
+    setup(2);
+    executor.slots[0]!.types = new Set(["transcode"]);
+    const a = submit({ type: "fake" });
+    const b = submit({ type: "fake" });
+    expect(executor.assigned.map((x) => [x.slot.id, x.job.id])).toEqual([["w1:1", a.id]]);
+    expect(store.get(b.id)?.status).toBe("queued");
+  });
+});
+
+describe("Scheduler release", () => {
+  test("requeues a running job immediately with the reason and no backoff", () => {
+    const job = submit();
+    clock.advance(500);
+    scheduler.release(job.id, "worker disconnected");
+    const after = store.get(job.id)!;
+    expect(after.status).toBe("queued");
+    expect(after.error).toBe("worker disconnected");
+    expect(after.runAfter).toBe(T0 + 500);
+    expect(after.attempts).toBe(1);
+    expect(scheduler.stats().running).toBe(0);
+  });
+
+  test("fails the job instead once attempts are exhausted", () => {
+    const job = submit({ maxAttempts: 1 });
+    scheduler.release(job.id, "worker disconnected");
+    expect(store.get(job.id)?.status).toBe("failed");
+    expect(store.get(job.id)?.error).toBe("worker disconnected");
+  });
+
+  test("released jobs are picked up again by the next free slot", () => {
+    const job = submit();
+    scheduler.release(job.id, "gone");
+    expect(store.get(job.id)?.status).toBe("queued");
+    // The FakeExecutor still thinks the slot is busy; free it.
+    executor.busy.clear();
+    scheduler.slotFreed();
+    expect(store.get(job.id)?.status).toBe("running");
+    expect(store.get(job.id)?.attempts).toBe(2);
+  });
+
+  test("release on a non-running job is a no-op", () => {
+    const job = submit({ runAfter: T0 + 99_999 });
+    scheduler.release(job.id, "x");
+    expect(store.get(job.id)?.status).toBe("queued");
+    expect(store.get(job.id)?.error).toBeNull();
+  });
+});
+
+describe("Scheduler progress batching", () => {
+  test("broadcasts immediately but writes to SQLite once per second in a batch", () => {
+    setup(2);
+    const a = submit();
+    const b = submit();
+    executor.reporter.progress(a.id, 0.2, "a1");
+    executor.reporter.progress(a.id, 0.4, "a2");
+    executor.reporter.progress(b.id, 0.9);
+
+    // Events carried the new values straight away...
+    const progressEvents = events.filter((e) => e.status === "running" && e.progress > 0);
+    expect(progressEvents.map((e) => [e.id, e.progress, e.message])).toEqual([
+      [a.id, 0.2, "a1"],
+      [a.id, 0.4, "a2"],
+      [b.id, 0.9, null],
+    ]);
+    // ...but the store has not been touched.
+    expect(store.get(a.id)?.progress).toBe(0);
+    expect(store.get(b.id)?.progress).toBe(0);
+    expect(clock.pendingCount()).toBe(1); // only the flush timer; nothing to schedule
+
+    clock.advance(999);
+    expect(store.get(a.id)?.progress).toBe(0);
+    clock.advance(1);
+    expect(store.get(a.id)?.progress).toBe(0.4);
+    expect(store.get(a.id)?.message).toBe("a2");
+    expect(store.get(b.id)?.progress).toBe(0.9);
+    expect(clock.pendingCount()).toBe(0);
+  });
+
+  test("a job that finishes before the flush is not overwritten by stale progress", () => {
+    const a = submit();
+    executor.reporter.progress(a.id, 0.5);
+    executor.finish(a.id, "done");
+    clock.advance(1000);
+    expect(store.get(a.id)?.status).toBe("succeeded");
+    expect(store.get(a.id)?.progress).toBe(1);
+    expect(store.get(a.id)?.result).toBe("done");
+  });
+
+  test("stop() flushes whatever is pending", () => {
+    const a = submit();
+    executor.reporter.progress(a.id, 0.7);
+    scheduler.stop();
+    expect(store.get(a.id)?.progress).toBe(0.7);
+    expect(clock.pendingCount()).toBe(0);
+  });
+
+  test("progress for a job this scheduler did not assign is accepted if the store says it is running", () => {
+    const job = submit({ runAfter: T0 + 99_999 });
+    store.claim(job.id, "w9", T0 + 15_000, T0); // claimed behind the scheduler's back (adopted after reconnect)
+    executor.reporter.progress(job.id, 0.3, "adopted");
+    expect(events.at(-1)).toMatchObject({ id: job.id, progress: 0.3, message: "adopted" });
+    expect(scheduler.stats().running).toBe(1);
+  });
+});

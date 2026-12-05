@@ -27,6 +27,7 @@ class MockReporter implements Reporter {
 
   progress(jobId: string, pct: number, message?: string) { this.calls.push({ kind: "progress", args: [jobId, pct, message] }); }
   log(jobId: string, line: string) { this.calls.push({ kind: "log", args: [jobId, line] }); }
+  release(jobId: string, reason: string) { this.terminal("release", [jobId, reason]); }
   succeed(jobId: string, result: unknown) { this.terminal("succeed", [jobId, result]); }
   fail(jobId: string, error: string, retryable: boolean) { this.terminal("fail", [jobId, error, retryable]); }
   slotFreed() { this.terminal("slotFreed", []); }
@@ -207,6 +208,7 @@ describe("Scheduler + LocalRunner integration", () => {
       succeed: (...a) => scheduler.succeed(...a),
       fail: (...a) => scheduler.fail(...a),
       log: (...a) => scheduler.log(...a),
+      release: (...a) => scheduler.release(...a),
       slotFreed: () => scheduler.slotFreed(),
     };
     runner = new LocalRunner({ slots: 2, handlers: defaultHandlers, reporter: lateReporter, sleep: instant, random: () => 1 });

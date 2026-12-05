@@ -8,6 +8,8 @@ import type { Job } from "../db/store";
 export interface Slot {
   id: string;
   workerId: string;
+  /** Job types this slot can run. Undefined means any type. */
+  types?: ReadonlySet<string>;
 }
 
 /** Scheduler-visible statistics handed to policies. Filled out in step 4. */
@@ -56,6 +58,12 @@ export interface Reporter {
   succeed(jobId: string, result: unknown): void;
   fail(jobId: string, error: string, retryable: boolean): void;
   log(jobId: string, line: string): void;
+  /**
+   * Give a running job back to the queue without penalty (no backoff), e.g.
+   * because its worker disconnected. Fails the job instead once attempts are
+   * exhausted, since every claim counts as an attempt.
+   */
+  release(jobId: string, reason: string): void;
   slotFreed(): void;
 }
 

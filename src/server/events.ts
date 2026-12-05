@@ -37,6 +37,8 @@ export interface EventHubOptions {
 interface Subscriber {
   controller: ReadableStreamDefaultController<Uint8Array>;
   filter: (ev: SchedulerEvent) => boolean;
+  /** Firehose subscribers also receive `workers` events. */
+  all: boolean;
 }
 
 const encoder = new TextEncoder();
@@ -104,10 +106,18 @@ export class EventHub {
     }
   }
 
-  /** SSE stream of every job and log event, preceded by a snapshot of all jobs and workers. */
+  /** Tell firehose subscribers the set of workers changed. */
+  publishWorkers(): void {
+    const bytes = frame("workers", this.workers());
+    for (const sub of [...this.subscribers]) {
+      if (sub.all) this.send(sub, bytes);
+    }
+  }
+
+  /** SSE stream of every job, log and workers event, preceded by a snapshot of all jobs and workers. */
   subscribeAll(): Response {
     const snapshot = frame("snapshot", { jobs: this.store.list(), workers: this.workers() });
-    return this.response(() => true, snapshot);
+    return this.response(() => true, snapshot, true);
   }
 
   /** SSE stream for one job, preceded by a snapshot of the job and its buffered logs. Undefined if unknown. */
@@ -116,7 +126,7 @@ export class EventHub {
     if (!job) return undefined;
     const snapshot = frame("snapshot", { job, logs: this.logsFor(jobId) });
     const filter = (ev: SchedulerEvent) => (ev.type === "job" ? ev.job.id === jobId : ev.jobId === jobId);
-    return this.response(filter, snapshot);
+    return this.response(filter, snapshot, false);
   }
 
   /** Stop the heartbeat, detach from the scheduler and end every stream. */
@@ -130,17 +140,17 @@ export class EventHub {
 
   // ---- internals ---------------------------------------------------------
 
-  private response(filter: Subscriber["filter"], snapshot: Uint8Array): Response {
-    return new Response(this.stream(filter, snapshot), { headers: SSE_HEADERS });
+  private response(filter: Subscriber["filter"], snapshot: Uint8Array, all: boolean): Response {
+    return new Response(this.stream(filter, snapshot, all), { headers: SSE_HEADERS });
   }
 
   /** Exposed for tests that want the raw stream without a Response. */
-  stream(filter: Subscriber["filter"], snapshot: Uint8Array): ReadableStream<Uint8Array> {
+  stream(filter: Subscriber["filter"], snapshot: Uint8Array, all = false): ReadableStream<Uint8Array> {
     let sub: Subscriber | undefined;
     return new ReadableStream<Uint8Array>(
       {
         start: (controller) => {
-          sub = { controller, filter };
+          sub = { controller, filter, all };
           controller.enqueue(snapshot);
           this.subscribers.add(sub);
         },

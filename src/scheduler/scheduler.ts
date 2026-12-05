@@ -7,7 +7,7 @@
  * anything could change (currently the earliest future `run_after`; leases
  * and cron join that `min` in later steps). No polling.
  */
-import type { Job, NewJobInput, Store } from "../db/store";
+import type { Job, NewJobInput, ProgressUpdate, Store } from "../db/store";
 import type { Clock } from "./clock";
 import type { Executor, Policy, Reporter, Run, SchedulerEvent, Stats } from "./types";
 
@@ -22,6 +22,8 @@ export interface SchedulerOptions {
   backoffBaseMs?: number;
   /** Source of jitter in [0, 1). Inject `() => 0` for deterministic tests. */
   random?: () => number;
+  /** Progress is broadcast immediately but written to SQLite at most this often. Default 1s. */
+  progressFlushMs?: number;
 }
 
 export type SchedulerListener = (event: SchedulerEvent) => void;
@@ -33,14 +35,21 @@ export class Scheduler implements Reporter {
   private readonly leaseMs: number;
   private readonly backoffBaseMs: number;
   private readonly random: () => number;
+  private readonly progressFlushMs: number;
   private policy: Policy;
 
   private ticking = false;
   private dirty = false;
   private cancelTimer: (() => void) | null = null;
+  private cancelFlushTimer: (() => void) | null = null;
   private readonly listeners = new Set<SchedulerListener>();
-  /** Jobs this scheduler has assigned and not yet seen finish. */
-  private readonly running = new Map<string, { startedAt: number; queuedAt: number | null }>();
+  /**
+   * Jobs this scheduler believes are running, with an in-memory copy of the
+   * job so progress events need no database read.
+   */
+  private readonly running = new Map<string, { job: Job; startedAt: number; queuedAt: number | null }>();
+  /** Progress updates not yet written to SQLite. */
+  private readonly pendingProgress = new Map<string, ProgressUpdate>();
 
   constructor(opts: SchedulerOptions) {
     this.store = opts.store;
@@ -50,6 +59,7 @@ export class Scheduler implements Reporter {
     this.leaseMs = opts.leaseMs ?? 15_000;
     this.backoffBaseMs = opts.backoffBaseMs ?? 1_000;
     this.random = opts.random ?? Math.random;
+    this.progressFlushMs = opts.progressFlushMs ?? 1_000;
   }
 
   // ---- observation -------------------------------------------------------
@@ -89,6 +99,7 @@ export class Scheduler implements Reporter {
     const result = this.store.cancel(jobId, now);
     if (!result) return undefined;
     if (result.previousStatus === "running") {
+      this.pendingProgress.delete(jobId);
       this.finishRun(result.job, now, "cancelled");
       this.executor.cancel(jobId);
     }
@@ -99,15 +110,43 @@ export class Scheduler implements Reporter {
 
   // ---- Reporter: what runners call back ---------------------------------
 
+  /**
+   * Broadcast immediately; write to SQLite at most once per progressFlushMs
+   * in one batched transaction. A job finishing before the flush simply drops
+   * its pending update, and flushProgress only touches running rows anyway.
+   */
   progress(jobId: string, pct: number, message?: string): void {
     const now = this.clock.now();
-    this.store.updateProgress({ id: jobId, pct, message }, now);
-    const job = this.store.get(jobId);
-    if (job && job.status === "running") this.emit({ type: "job", job });
+    let entry = this.running.get(jobId);
+    if (!entry) {
+      // Not assigned by this scheduler instance (e.g. adopted after a worker
+      // reconnect). Trust the store if it says the job is running.
+      const job = this.store.get(jobId);
+      if (!job || job.status !== "running") return;
+      entry = { job, startedAt: now, queuedAt: job.queuedAt };
+      this.running.set(jobId, entry);
+    }
+    entry.job = { ...entry.job, progress: pct, message: message ?? entry.job.message, updatedAt: now };
+    this.pendingProgress.set(jobId, { id: jobId, pct, message });
+    this.emit({ type: "job", job: entry.job });
+    if (!this.cancelFlushTimer) {
+      this.cancelFlushTimer = this.clock.setTimer(now + this.progressFlushMs, () => this.flushProgress());
+    }
+  }
+
+  /** Write buffered progress updates. Runs on the flush timer and at stop(). */
+  flushProgress(): void {
+    this.cancelFlushTimer?.();
+    this.cancelFlushTimer = null;
+    if (this.pendingProgress.size === 0) return;
+    const updates = [...this.pendingProgress.values()];
+    this.pendingProgress.clear();
+    this.store.flushProgress(updates, this.clock.now());
   }
 
   succeed(jobId: string, result: unknown): void {
     const now = this.clock.now();
+    this.pendingProgress.delete(jobId);
     const job = this.store.succeed(jobId, result, now);
     // undefined means the job was cancelled underneath the runner; the
     // store already ignored the late result.
@@ -121,6 +160,7 @@ export class Scheduler implements Reporter {
 
   fail(jobId: string, error: string, retryable: boolean): void {
     const now = this.clock.now();
+    this.pendingProgress.delete(jobId);
     const before = this.store.get(jobId);
     if (before && before.status === "running") {
       let after: Job | undefined;
@@ -133,6 +173,29 @@ export class Scheduler implements Reporter {
       } else {
         after = this.store.fail(jobId, error, now);
         outcome = "failed";
+      }
+      if (after) {
+        this.finishRun(after, now, outcome);
+        this.emit({ type: "job", job: after });
+      }
+    }
+    this.running.delete(jobId);
+    this.tick();
+  }
+
+  release(jobId: string, reason: string): void {
+    const now = this.clock.now();
+    this.pendingProgress.delete(jobId);
+    const before = this.store.get(jobId);
+    if (before && before.status === "running") {
+      let after: Job | undefined;
+      let outcome: Run["outcome"];
+      if (before.attempts >= before.maxAttempts) {
+        after = this.store.fail(jobId, reason, now);
+        outcome = "failed";
+      } else {
+        after = this.store.requeue(jobId, now, reason, now);
+        outcome = "requeued";
       }
       if (after) {
         this.finishRun(after, now, outcome);
@@ -186,7 +249,11 @@ export class Scheduler implements Reporter {
 
     for (const slot of this.executor.freeSlots()) {
       while (ready.length > 0) {
-        const pick = this.policy.pick(ready, { slot, now, stats });
+        // Eligibility is decided here, before the policy: a slot only sees
+        // jobs it can run. Resource fit and limits join this filter later.
+        const candidates = slot.types ? ready.filter((j) => slot.types!.has(j.type)) : ready;
+        if (candidates.length === 0) break;
+        const pick = this.policy.pick(candidates, { slot, now, stats });
         if (pick === null) break; // policy leaves this slot idle
 
         // Remove the pick whether or not the claim succeeds: a failed claim
@@ -198,7 +265,7 @@ export class Scheduler implements Reporter {
         const claimed = this.store.claim(pick.id, slot.workerId, now + this.leaseMs, now);
         if (!claimed) continue;
 
-        this.running.set(claimed.id, { startedAt: now, queuedAt: claimed.queuedAt });
+        this.running.set(claimed.id, { job: claimed, startedAt: now, queuedAt: claimed.queuedAt });
         stats.running++;
         this.executor.assign(slot, claimed);
         this.emit({ type: "job", job: claimed });
@@ -220,8 +287,9 @@ export class Scheduler implements Reporter {
     });
   }
 
-  /** Cancel the armed timer. Call on shutdown. */
+  /** Flush pending progress and cancel all timers. Call on shutdown. */
   stop(): void {
+    this.flushProgress();
     this.cancelTimer?.();
     this.cancelTimer = null;
   }

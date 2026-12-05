@@ -48,6 +48,12 @@ source.addEventListener("job", (e) => {
   renderAll();
 });
 
+// Sent when a worker connects or disconnects.
+source.addEventListener("workers", (e) => {
+  workers = JSON.parse(e.data);
+  renderWorkers();
+});
+
 function setConn(state, text) {
   connEl.className = `conn ${state}`;
   connEl.textContent = text;
@@ -156,6 +162,13 @@ function renderWorkers() {
   const busy = new Map();
   for (const job of jobs.values()) {
     if (job.status === "running" && job.workerId) busy.set(job.workerId, (busy.get(job.workerId) ?? 0) + 1);
+  }
+  if (workers.length === 0) {
+    const none = document.createElement("span");
+    none.className = "muted";
+    none.textContent = "No workers connected. Start one with: bun run worker";
+    workersEl.replaceChildren(none);
+    return;
   }
   workersEl.replaceChildren(
     ...workers.map((w) => {

@@ -26,6 +26,7 @@ beforeAll(() => {
     succeed: (id, r) => scheduler.succeed(id, r),
     fail: (id, e, retryable) => scheduler.fail(id, e, retryable),
     log: (id, line) => scheduler.log(id, line),
+  release: (id, reason) => scheduler.release(id, reason),
     slotFreed: () => scheduler.slotFreed(),
   };
   // Instant sleep and random=1: every fake job completes successfully on microtasks.
@@ -35,7 +36,7 @@ beforeAll(() => {
   hub = new EventHub({ store, workers, heartbeatMs: 0 });
   hub.attach(scheduler);
   const app = createApp({ store, scheduler, hub, workers });
-  server = Bun.serve({ port: 0, fetch: app.fetch });
+  server = Bun.serve({ port: 0, fetch: app.fetch, websocket: app.websocket });
   base = server.url.origin;
 });
 

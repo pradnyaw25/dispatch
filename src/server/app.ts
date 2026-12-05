@@ -5,15 +5,21 @@
  * HTTP carries commands (submit, list, cancel). Everything the browser
  * watches arrives over SSE from the EventHub.
  */
+import type { Server, ServerWebSocket } from "bun";
 import type { JobStatus, NewJobInput, Store } from "../db/store";
 import type { Scheduler } from "../scheduler/scheduler";
 import type { EventHub, WorkerInfo } from "./events";
+import type { WorkerPool } from "./worker-pool";
 
 export interface AppDeps {
   store: Store;
   scheduler: Scheduler;
   hub: EventHub;
   workers: () => WorkerInfo[];
+  /** When present, GET /worker upgrades to the worker WebSocket protocol. */
+  pool?: WorkerPool;
+  /** Bearer token workers must present on the upgrade request. */
+  workerToken?: string;
 }
 
 const STATUSES: ReadonlySet<string> = new Set<JobStatus>(["queued", "running", "succeeded", "failed", "cancelled"]);
@@ -76,7 +82,7 @@ export function parseJobInput(body: unknown, dedupeKey?: string): ParseResult {
 }
 
 export function createApp(deps: AppDeps) {
-  const { store, scheduler, hub, workers } = deps;
+  const { store, scheduler, hub, workers, pool, workerToken } = deps;
 
   async function postJob(req: Request): Promise<Response> {
     let body: unknown;
@@ -112,13 +118,29 @@ export function createApp(deps: AppDeps) {
     return hub.subscribeJob(id) ?? json({ error: "not found" }, 404);
   }
 
+  /** Accepts `Authorization: Bearer <token>` or `?token=` (for clients that cannot set headers). */
+  function workerAuthorized(req: Request, url: URL): boolean {
+    if (!workerToken) return false;
+    const header = req.headers.get("Authorization") ?? "";
+    const presented = header.startsWith("Bearer ") ? header.slice(7) : url.searchParams.get("token");
+    return presented === workerToken;
+  }
+
   const JOB_PATH = /^\/jobs\/([^/]+)(?:\/(cancel|events))?$/;
 
   return {
-    async fetch(req: Request): Promise<Response> {
+    /** Bun.serve `fetch`. Returns undefined only after a successful WebSocket upgrade. */
+    async fetch(req: Request, server?: Server<undefined>): Promise<Response | undefined> {
       const url = new URL(req.url);
       const { pathname } = url;
       const method = req.method;
+
+      if (pathname === "/worker") {
+        if (!pool || !server) return json({ error: "not found" }, 404);
+        if (!workerAuthorized(req, url)) return json({ error: "unauthorized" }, 401);
+        if (server.upgrade(req)) return undefined;
+        return json({ error: "expected a WebSocket upgrade" }, 400);
+      }
 
       if (pathname === "/jobs") {
         if (method === "POST") return postJob(req);
@@ -139,6 +161,19 @@ export function createApp(deps: AppDeps) {
       }
 
       return json({ error: "not found" }, 404);
+    },
+
+    /** Bun.serve `websocket` handlers, forwarding socket lifecycle to the pool. */
+    websocket: {
+      open(ws: ServerWebSocket<undefined>) {
+        pool?.onOpen(ws);
+      },
+      message(ws: ServerWebSocket<undefined>, message: string | Buffer) {
+        pool?.onMessage(ws, typeof message === "string" ? message : message.toString());
+      },
+      close(ws: ServerWebSocket<undefined>) {
+        pool?.onClose(ws);
+      },
     },
   };
 }

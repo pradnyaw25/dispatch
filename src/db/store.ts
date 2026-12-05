@@ -162,7 +162,7 @@ export class Store {
         WHERE id = $id AND status = 'running'`),
       succeed: q(`
         UPDATE jobs
-        SET status = 'succeeded', progress = 1, result = $result, worker_id = NULL,
+        SET status = 'succeeded', progress = 1, result = $result, error = NULL, worker_id = NULL,
             lease_until = NULL, updated_at = $now
         WHERE id = $id AND status = 'running'
         RETURNING *`),

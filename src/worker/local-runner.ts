@@ -1,11 +1,12 @@
 /**
  * LocalRunner: an Executor that runs handlers in-process on a fixed number
- * of slots. Step 1's stand-in for separate worker processes; the scheduler
- * cannot tell the difference.
+ * of slots. Useful for one-process demos and tests; production execution
+ * goes through separate worker processes via the WorkerPool.
  */
 import type { Job } from "../db/store";
 import type { Executor, Reporter, Slot } from "../scheduler/types";
-import { abortableSleep, FatalError, type Handler, type HandlerContext } from "./handlers";
+import { executeJob } from "./execute";
+import type { Handler } from "./handlers";
 
 export interface LocalRunnerOptions {
   slots: number;
@@ -28,8 +29,8 @@ export class LocalRunner implements Executor {
   readonly slots: Slot[];
   private readonly handlers: Record<string, Handler>;
   private readonly reporter: Reporter;
-  private readonly sleepFn: (ms: number, signal: AbortSignal) => Promise<void>;
-  private readonly random: () => number;
+  private readonly sleepFn?: (ms: number, signal: AbortSignal) => Promise<void>;
+  private readonly random?: () => number;
 
   private readonly busy = new Map<string, string>(); // slotId -> jobId
   private readonly active = new Map<string, ActiveJob>(); // jobId -> run state
@@ -42,8 +43,8 @@ export class LocalRunner implements Executor {
     }));
     this.handlers = opts.handlers;
     this.reporter = opts.reporter;
-    this.sleepFn = opts.sleep ?? abortableSleep;
-    this.random = opts.random ?? Math.random;
+    this.sleepFn = opts.sleep;
+    this.random = opts.random;
   }
 
   freeSlots(): Slot[] {
@@ -68,42 +69,29 @@ export class LocalRunner implements Executor {
     this.active.get(jobId)?.controller.abort(new Error("cancelled"));
   }
 
-  /** Never throws. Frees the slot before reporting, so one tick records the outcome and refills the slot. */
+  /** Frees the slot before reporting, so one tick records the outcome and refills the slot. */
   private async run(job: Job, controller: AbortController): Promise<void> {
-    const { signal } = controller;
-    const ctx: HandlerContext = {
-      signal,
-      progress: (pct, message) => {
-        if (signal.aborted) return; // a handler that ignored the abort must not resurrect anything
-        this.reporter.progress(job.id, Math.min(1, Math.max(0, pct)), message);
+    const result = await executeJob(
+      job,
+      this.handlers,
+      {
+        progress: (pct, message) => this.reporter.progress(job.id, pct, message),
+        log: (line) => this.reporter.log(job.id, line),
       },
-      log: (line) => {
-        if (signal.aborted) return;
-        this.reporter.log(job.id, line);
-      },
-      sleep: (ms) => this.sleepFn(ms, signal),
-      random: this.random,
-    };
-
-    try {
-      const handler = this.handlers[job.type];
-      if (!handler) throw new FatalError(`no handler for job type "${job.type}"`);
-      const result = await handler(job, ctx);
-      this.release(job.id);
-      if (signal.aborted) {
-        this.reporter.slotFreed();
-      } else {
-        this.reporter.succeed(job.id, result);
-      }
-    } catch (err) {
-      this.release(job.id);
-      if (signal.aborted) {
+      { signal: controller.signal, sleep: this.sleepFn, random: this.random },
+    );
+    this.release(job.id);
+    switch (result.outcome) {
+      case "succeeded":
+        this.reporter.succeed(job.id, result.result);
+        break;
+      case "failed":
+        this.reporter.fail(job.id, result.error, result.retryable);
+        break;
+      case "aborted":
         // Cancelled: the scheduler already wrote `cancelled`; only the slot matters.
         this.reporter.slotFreed();
-      } else {
-        const message = err instanceof Error ? err.message : String(err);
-        this.reporter.fail(job.id, message, !(err instanceof FatalError));
-      }
+        break;
     }
   }
 

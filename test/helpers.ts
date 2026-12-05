@@ -1,6 +1,37 @@
 import type { Job } from "../src/db/store";
 import type { Executor, Reporter, Slot } from "../src/scheduler/types";
 
+/** A Reporter that only records what it was told. */
+export class RecordingReporter implements Reporter {
+  readonly calls: Array<{ kind: string; args: unknown[] }> = [];
+  /** Optional hook run on every call, e.g. to inspect executor state at that instant. */
+  onCall?: (kind: string) => void;
+
+  progress(jobId: string, pct: number, message?: string) { this.record("progress", [jobId, pct, message]); }
+  succeed(jobId: string, result: unknown) { this.record("succeed", [jobId, result]); }
+  fail(jobId: string, error: string, retryable: boolean) { this.record("fail", [jobId, error, retryable]); }
+  log(jobId: string, line: string) { this.record("log", [jobId, line]); }
+  release(jobId: string, reason: string) { this.record("release", [jobId, reason]); }
+  slotFreed() { this.record("slotFreed", []); }
+
+  of(kind: string) { return this.calls.filter((c) => c.kind === kind); }
+  private record(kind: string, args: unknown[]) {
+    this.calls.push({ kind, args });
+    this.onCall?.(kind);
+  }
+}
+
+/** Poll until `cond` returns a truthy value, or fail after timeoutMs. */
+export async function waitFor<T>(cond: () => T | undefined | false | null, timeoutMs = 3000, label = "condition"): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const v = cond();
+    if (v) return v;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await Bun.sleep(5);
+  }
+}
+
 /**
  * Test double for an Executor. Holds N slots, records assignments, and lets
  * tests drive completion through the Reporter the way a runner would.

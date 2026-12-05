@@ -116,12 +116,15 @@ describe("Store progress and completion", () => {
     expect(store.get(b.id)?.message).toBe("nearly");
   });
 
-  test("succeed records the result and clears the worker", () => {
+  test("succeed records the result and clears the worker and any earlier error", () => {
     const job = submit(T0);
     store.claim(job.id, "w1", T0 + 15_000, T0);
+    store.requeue(job.id, T0, "worker disconnected", T0 + 1);
+    store.claim(job.id, "w2", T0 + 15_000, T0 + 2);
     const done = store.succeed(job.id, { out: 42 }, T0 + 100);
     expect(done?.status).toBe("succeeded");
     expect(done?.result).toEqual({ out: 42 });
+    expect(done?.error).toBeNull();
     expect(done?.progress).toBe(1);
     expect(done?.workerId).toBeNull();
     expect(done?.leaseUntil).toBeNull();

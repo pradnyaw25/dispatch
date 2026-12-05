@@ -6,7 +6,8 @@
   "scripts": {
     "typecheck": "bun check",
     "dev": "bun --watch src/server/index.ts", 
-    "test": "bun test" 
+    "worker": "bun src/worker/main.ts",
+    "test": "bun test"
   },
   "devDependencies": {
     "@types/bun": "latest"
